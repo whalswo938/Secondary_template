@@ -1,0 +1,393 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Cato vSocket SECONDARY deployment into an EXISTING VPC.
+  Creates Secondary WAN, MGMT and LAN subnets and ENIs.
+  Reuses the existing VPC Internet Gateway and the Primary LAN route table.
+  All three Secondary subnets are created in the selected Availability Zone.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: "Existing Network"
+        Parameters:
+          - ExistingVPCId
+          - AvailabilityZone
+          - ExistingInternetGatewayId
+          - ExistingLANRouteTableId
+          - ExistingInstanceProfileName
+      - Label:
+          default: "Secondary Subnet CIDRs"
+        Parameters:
+          - SecondaryMGMTSubnetCIDR
+          - SecondaryWANSubnetCIDR
+          - SecondaryLANSubnetCIDR
+      - Label:
+          default: "Secondary Interface Private IPs"
+        Parameters:
+          - SecondaryMGMTPrivateIP
+          - SecondaryWANPrivateIP
+          - SecondaryLANPrivateIP
+      - Label:
+          default: "Instance Configuration"
+        Parameters:
+          - ImageId
+          - InstanceType
+          - MyKeyPair
+          - SerialNumber
+          - ManagementIngressCIDR
+          - LANIngressCIDR
+
+Parameters:
+  ExistingVPCId:
+    Type: AWS::EC2::VPC::Id
+    Description: Select the EXISTING VPC already used by the Primary vSocket.
+
+  AvailabilityZone:
+    Type: AWS::EC2::AvailabilityZone::Name
+    Default: ap-northeast-2b
+    Description: Secondary subnets and ENIs will be created in this AZ. Must match the AZ of the selected design.
+
+  ExistingInternetGatewayId:
+    Type: String
+    Description: ID of the Internet Gateway already attached to the selected VPC (for example igw-xxxxxxxx).
+
+  ExistingLANRouteTableId:
+    Type: String
+    Description: ID of the existing private LAN route table shared with the Primary vSocket.
+
+  ExistingInstanceProfileName:
+    Type: String
+    Description: >
+      Existing IAM Instance Profile name with the Cato vSocket HA permissions to manage
+      the shared LAN route table. Attach the same HA-capable IAM permissions to BOTH sockets.
+
+  SecondaryMGMTSubnetCIDR:
+    Type: String
+    Default: 10.1.5.0/24
+    AllowedPattern: '(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})/(\d{1,2})'
+    Description: New Secondary MGMT subnet CIDR inside the selected VPC.
+
+  SecondaryWANSubnetCIDR:
+    Type: String
+    Default: 10.1.4.0/24
+    AllowedPattern: '(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})/(\d{1,2})'
+    Description: New Secondary WAN subnet CIDR inside the selected VPC.
+
+  SecondaryLANSubnetCIDR:
+    Type: String
+    Default: 10.1.6.0/24
+    AllowedPattern: '(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})/(\d{1,2})'
+    Description: New Secondary LAN subnet CIDR inside the selected VPC.
+
+  SecondaryMGMTPrivateIP:
+    Type: String
+    Default: 10.1.5.10
+    AllowedPattern: '(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})'
+    Description: Private IP for the Secondary MGMT ENI; must be inside the MGMT subnet.
+
+  SecondaryWANPrivateIP:
+    Type: String
+    Default: 10.1.4.10
+    AllowedPattern: '(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})'
+    Description: Private IP for the Secondary WAN ENI; must be inside the WAN subnet.
+
+  SecondaryLANPrivateIP:
+    Type: String
+    Default: 10.1.6.10
+    AllowedPattern: '(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})'
+    Description: Private IP for the Secondary LAN ENI; must be inside the LAN subnet.
+
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/marketplace/prod-v7snmvnf6hhfc/26.0.22790.1
+    Description: >
+      Marketplace AMI alias. This default matches the source template supplied in this conversation.
+      It MUST be the same vSocket software version as the Primary.
+
+  InstanceType:
+    Type: String
+    Default: c7i.xlarge
+    AllowedValues:
+      - d2.xlarge
+      - c3.xlarge
+      - t3.large
+      - t3.xlarge
+      - c4.xlarge
+      - c5.xlarge
+      - c5d.xlarge
+      - c5n.xlarge
+      - c7i.xlarge
+      - c7i.2xlarge
+      - c7i.4xlarge
+      - c7i.8xlarge
+    Description: EC2 instance type. Must be supported by the selected Marketplace AMI.
+
+  MyKeyPair:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Select an existing EC2 key pair.
+
+  SerialNumber:
+    Type: String
+    Description: Secondary vSocket serial number generated in the Cato Management Application.
+
+  ManagementIngressCIDR:
+    Type: String
+    Default: 0.0.0.0/0
+    AllowedPattern: '(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})/(\d{1,2})'
+    Description: Restrict TCP 443 inbound to trusted source IP ranges where possible.
+
+  LANIngressCIDR:
+    Type: String
+    Default: 10.1.0.0/16
+    AllowedPattern: '(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})\\.(\d{1,3})/(\d{1,2})'
+    Description: Allow LAN-side traffic from the VPC CIDR. Must include the Primary and Secondary LAN interfaces.
+
+Resources:
+  SecondaryMGMTSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ExistingVPCId
+      AvailabilityZone: !Ref AvailabilityZone
+      CidrBlock: !Ref SecondaryMGMTSubnetCIDR
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-MGMT-Subnet'
+
+  SecondaryWANSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ExistingVPCId
+      AvailabilityZone: !Ref AvailabilityZone
+      CidrBlock: !Ref SecondaryWANSubnetCIDR
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-WAN-Subnet'
+
+  SecondaryLANSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ExistingVPCId
+      AvailabilityZone: !Ref AvailabilityZone
+      CidrBlock: !Ref SecondaryLANSubnetCIDR
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-LAN-Subnet'
+
+  SecondaryInternalSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Cato Secondary LAN security group
+      VpcId: !Ref ExistingVPCId
+      SecurityGroupIngress:
+        - IpProtocol: -1
+          CidrIp: !Ref LANIngressCIDR
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-Internal-SG'
+
+  SecondaryExternalSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Cato Secondary WAN and MGMT security group
+      VpcId: !Ref ExistingVPCId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref ManagementIngressCIDR
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-External-SG'
+
+  SecondaryLANENI:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref SecondaryLANSubnet
+      PrivateIpAddress: !Ref SecondaryLANPrivateIP
+      SourceDestCheck: false
+      GroupSet:
+        - !Ref SecondaryInternalSG
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-LAN-ENI'
+
+  SecondaryMGMTENI:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref SecondaryMGMTSubnet
+      PrivateIpAddress: !Ref SecondaryMGMTPrivateIP
+      SourceDestCheck: true
+      GroupSet:
+        - !Ref SecondaryExternalSG
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-MGMT-ENI'
+
+  SecondaryWANENI:
+    Type: AWS::EC2::NetworkInterface
+    Properties:
+      SubnetId: !Ref SecondaryWANSubnet
+      PrivateIpAddress: !Ref SecondaryWANPrivateIP
+      SourceDestCheck: true
+      GroupSet:
+        - !Ref SecondaryExternalSG
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-WAN-ENI'
+
+  SecondaryMGMTRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ExistingVPCId
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-MGMT-RT'
+
+  SecondaryWANRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ExistingVPCId
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-WAN-RT'
+
+  SecondaryMGMTRoute:
+    Type: AWS::EC2::Route
+    DependsOn:
+      - SecondaryMGMTSubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref SecondaryMGMTRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref ExistingInternetGatewayId
+
+  SecondaryWANRoute:
+    Type: AWS::EC2::Route
+    DependsOn:
+      - SecondaryWANSubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref SecondaryWANRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref ExistingInternetGatewayId
+
+  SecondaryMGMTSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SecondaryMGMTSubnet
+      RouteTableId: !Ref SecondaryMGMTRouteTable
+
+  SecondaryWANSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SecondaryWANSubnet
+      RouteTableId: !Ref SecondaryWANRouteTable
+
+  SecondaryLANSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SecondaryLANSubnet
+      RouteTableId: !Ref ExistingLANRouteTableId
+
+  SecondaryInstance:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - SecondaryMGMTRoute
+      - SecondaryWANRoute
+      - SecondaryLANSubnetRouteTableAssociation
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref ImageId
+      KeyName: !Ref MyKeyPair
+      IamInstanceProfile: !Ref ExistingInstanceProfileName
+      NetworkInterfaces:
+        - NetworkInterfaceId: !Ref SecondaryMGMTENI
+          DeviceIndex: 0
+        - NetworkInterfaceId: !Ref SecondaryWANENI
+          DeviceIndex: 1
+        - NetworkInterfaceId: !Ref SecondaryLANENI
+          DeviceIndex: 2
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeType: gp3
+            DeleteOnTermination: true
+            VolumeSize: 32
+            Encrypted: true
+      Tenancy: default
+      UserData:
+        Fn::Base64: !Ref SerialNumber
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-vSocket'
+
+  SecondaryMGMTENIEIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-MGMT-EIP'
+
+  SecondaryWANENIEIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-Secondary-WAN-EIP'
+
+  SecondaryMGMTENIEIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    DependsOn:
+      - SecondaryInstance
+    Properties:
+      AllocationId: !GetAtt SecondaryMGMTENIEIP.AllocationId
+      NetworkInterfaceId: !Ref SecondaryMGMTENI
+
+  SecondaryWANENIEIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    DependsOn:
+      - SecondaryInstance
+    Properties:
+      AllocationId: !GetAtt SecondaryWANENIEIP.AllocationId
+      NetworkInterfaceId: !Ref SecondaryWANENI
+
+Outputs:
+  SecondaryVPCId:
+    Description: Existing VPC selected for the Secondary vSocket.
+    Value: !Ref ExistingVPCId
+
+  SecondaryInstanceId:
+    Description: Secondary vSocket EC2 instance ID.
+    Value: !Ref SecondaryInstance
+
+  SecondaryMGMTSubnetId:
+    Value: !Ref SecondaryMGMTSubnet
+
+  SecondaryWANSubnetId:
+    Value: !Ref SecondaryWANSubnet
+
+  SecondaryLANSubnetId:
+    Value: !Ref SecondaryLANSubnet
+
+  SecondaryMGMTENIId:
+    Value: !Ref SecondaryMGMTENI
+
+  SecondaryWANENIId:
+    Value: !Ref SecondaryWANENI
+
+  SecondaryLANENIId:
+    Value: !Ref SecondaryLANENI
+
+  SharedLANRouteTableId:
+    Description: Existing Primary LAN route table associated with the Secondary LAN subnet.
+    Value: !Ref ExistingLANRouteTableId
+
+  SecondaryMGMTElasticIP:
+    Value: !Ref SecondaryMGMTENIEIP
+
+  SecondaryWANElasticIP:
+    Value: !Ref SecondaryWANENIEIP
